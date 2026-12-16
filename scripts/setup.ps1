@@ -73,6 +73,7 @@ try {
   if (-not $SkipRegen -or -not (Test-Path $Gen)) {
     Step 'Translating default.xbe to C (several minutes)'
     $Sections = 'WMVDEC,D3D,D3DX,DSOUND,WMADECXM,WMADEC,XGRPH,XPP,DOLBY'
+    Run python -m tools.xbe_parser $Xbe --json (Join-Path $Game 'default_analysis.json')
     Run python -m tools.disasm $Xbe --text-only --extra-sections $Sections --seed-functions (Join-Path $Root 'seeds.json') --force
     python -m tools.func_id $Xbe > (Join-Path $Root 'func_id.log')
     Run python -m tools.abi_analysis $Xbe
