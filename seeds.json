@@ -1,0 +1,69 @@
+[
+ {
+  "start": "0x004167C4",
+  "note": "XPP class driver init, reached only through the driver table"
+ },
+ {
+  "start": "0x0035C9A0",
+  "note": "referenced from .text"
+ },
+ {
+  "start": "0x00380070",
+  "note": "referenced from .data"
+ },
+ {
+  "start": "0x002B2045",
+  "not_function": true,
+  "note": "only 'called' by bytes of the animation tables in .text; lands inside a real function"
+ },
+ {
+  "start": "0x002B2727",
+  "not_function": true,
+  "note": "only 'called' by bytes of the animation tables in .text; lands inside a real function"
+ },
+ {
+  "start": "0x002DA747",
+  "not_function": true,
+  "note": "only 'called' by bytes of the animation tables in .text; lands inside a real function"
+ },
+ {
+  "start": "0x002DC5FB",
+  "not_function": true,
+  "note": "only 'called' by bytes of the animation tables in .text; lands inside a real function"
+ },
+ {
+  "start": "0x002DDB21",
+  "not_function": true,
+  "note": "only 'called' by bytes of the animation tables in .text; lands inside a real function"
+ },
+ {
+  "start": "0x002E0048",
+  "not_function": true,
+  "note": "only 'called' by bytes of the animation tables in .text; lands inside a real function"
+ },
+ {
+  "start": "0x00385F33",
+  "not_function": true,
+  "note": "only 'called' by bytes of the animation tables in .text; lands inside a real function"
+ },
+ {
+  "start": "0x00387DE7",
+  "not_function": true,
+  "note": "only 'called' by bytes of the animation tables in .text; lands inside a real function"
+ },
+ {
+  "start": "0x0038930D",
+  "not_function": true,
+  "note": "only 'called' by bytes of the animation tables in .text; lands inside a real function"
+ },
+ {
+  "start": "0x003C2CF7",
+  "not_function": true,
+  "note": "only 'called' by bytes of the animation tables in .text; lands inside a real function"
+ },
+ {
+  "start": "0x003C60D1",
+  "not_function": true,
+  "note": "only 'called' by bytes of the animation tables in .text; lands inside a real function"
+ }
+]

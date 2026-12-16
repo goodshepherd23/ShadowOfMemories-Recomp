@@ -1,0 +1,801 @@
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 8405d31..c7288d3 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -1527,37 +1527,13 @@ static void bridge_free_guest_pages(uint32_t base_ptr, uint32_t size_ptr,
+     base = BRIDGE_MEM32(base_ptr);
+     size = BRIDGE_MEM32(size_ptr);
+ 
+-    /* A release may name its size, as the kernel allows: the whole block, or
+-     * its end. Enter the Matrix reads each level file into one buffer, keeps
+-     * the front and releases the rest from a page boundary to the last byte;
+-     * refused, those megabytes never came back and a later level's buffer
+-     * found no room, which the game reports as a dirty disc. A release from
+-     * the middle of a block that stops short of its end is still refused. */
+-    if (free_type == BRIDGE_MEM_RELEASE && size != 0) {
+-        uint32_t rest = xbox_HeapBlockSize(base);
+-        if (rest && ((size + 0xFFFu) & ~0xFFFu) >= rest) {
+-            if (!bridge_heap_interior(base, rest)) {
+-                size = 0;                       /* the whole block: below */
+-            } else if (!(base & 0xFFFu) && xbox_HeapFreeTail(base)) {
+-                BRIDGE_MEM32(size_ptr) = rest;
+-                g_eax = 0;
+-                releases++;
+-                return;
+-            }
+-        }
+-    }
+     if ((free_type != BRIDGE_MEM_DECOMMIT && free_type != BRIDGE_MEM_RELEASE)
+             || (free_type == BRIDGE_MEM_RELEASE && size != 0)) {
+         g_eax = 0xC00000F0u;           /* STATUS_INVALID_PARAMETER_2..3 */
+         if (refused++ < 8) {
+-            uint32_t rest = xbox_HeapBlockSize(base), back = 0;
+-            while (rest && back < base
+-                    && xbox_HeapBlockSize(base - back - 1) == rest + back + 1)
+-                back++;
+             fprintf(stderr, "  [KERNEL] NtFreeVirtualMemory: base=0x%08X "
+-                    "size=%u type=0x%X refused (bad type/size; block 0x%08X"
+-                    " of %u bytes)\n",
+-                    base, size, free_type, base - back, rest + back);
++                    "size=%u type=0x%X refused (bad type/size)\n",
++                    base, size, free_type);
+             fflush(stderr);
+         }
+         return;
+diff --git a/src/kernel/nv2a_d3d11.c b/src/kernel/nv2a_d3d11.c
+index fd0417f..aef2e43 100644
+--- a/src/kernel/nv2a_d3d11.c
++++ b/src/kernel/nv2a_d3d11.c
+@@ -23,6 +23,20 @@
+ 
+ #include "nv2a_gpu.h"
+ 
++/* The window thread presents movie frames (nv2a_gpu_present_rgb) while the
++ * executor may still be drawing, and both use the one immediate context. The
++ * public entry points at the end of this file take a lock around these. */
++#define nv2a_gpu_draw gpu_locked_draw
++#define nv2a_gpu_draw_vs gpu_locked_draw_vs
++#define nv2a_gpu_vs_ready gpu_locked_vs_ready
++#define nv2a_gpu_clear gpu_locked_clear
++#define nv2a_gpu_download gpu_locked_download
++#define nv2a_gpu_present gpu_locked_present
++#define nv2a_gpu_frame gpu_locked_frame
++#define nv2a_gpu_zpass_enable gpu_locked_zpass_enable
++#define nv2a_gpu_zpass_reset gpu_locked_zpass_reset
++#define nv2a_gpu_zpass_count gpu_locked_zpass_count
++
+ #define GPU_LOG(...) do { fprintf(stderr, "[D3D11] " __VA_ARGS__); fflush(stderr); } while (0)
+ 
+ /* Depth is scaled a hair under the buffer's range, so geometry exactly at
+@@ -1171,7 +1185,7 @@ static void use_pipe(int pipe)
+         ID3D11DeviceContext_VSSetShader(G.ctx, G.vs, NULL, 0);
+ }
+ 
+-void nv2a_gpu_draw(const Nv2aGpuDraw *d, const Nv2aGpuVertex *v, uint32_t n)
++static void nv2a_gpu_draw(const Nv2aGpuDraw *d, const Nv2aGpuVertex *v, uint32_t n)
+ {
+     Surf *s;
+ 
+@@ -1514,8 +1528,15 @@ static int swap_get(HWND hwnd)
+         }
+         G.swap_hwnd = hwnd; G.swap_w = w; G.swap_h = h;
+         hdr_probe();
+-    } else if ((G.frame & 63) == 0) {
+-        hdr_probe();                           /* the user can switch it, or move the window */
++    } else {
++        /* The user can switch it, or move the window. By time, not by frame
++         * number: a movie presents without any flip. */
++        static DWORD probed;
++        DWORD now = GetTickCount();
++        if (now - probed >= 1000) {
++            probed = now;
++            hdr_probe();
++        }
+     }
+     hdr = G.want_hdr && G.hdr_display;
+     if (w != G.swap_w || h != G.swap_h || hdr != G.swap_hdr) {
+@@ -1545,21 +1566,15 @@ static int swap_get(HWND hwnd)
+     return G.swap_rtv != NULL;
+ }
+ 
+-int nv2a_gpu_present(uint32_t addr, uint32_t src_w, uint32_t src_h, void *hwnd, float aspect)
++/* `src`, its top-left u1 x v1 part, letterboxed into the window with the host
++ * menu over it. swap_get has succeeded. */
++static int present_srv(ID3D11ShaderResourceView *src, float u1, float v1, float aspect)
+ {
+-    Surf *s;
+     float black[4] = {0, 0, 0, 1}, dw, dh;
+     const uint32_t *ovl;
+     uint32_t ow, oh;
+     int changed = 0;
+ 
+-    if (G.state <= 0)
+-        return 0;
+-    s = surf_find(addr);
+-    if (!s || s->swizzled || !swap_get((HWND)hwnd))
+-        return 0;
+-    if (src_w > s->w || !src_w) src_w = s->w;
+-    if (src_h > s->h || !src_h) src_h = s->h;
+     if (!(aspect > 0.2f && aspect < 8.0f))
+         aspect = 4.0f / 3.0f;
+     dw = (float)G.swap_w; dh = dw / aspect;
+@@ -1568,7 +1583,7 @@ int nv2a_gpu_present(uint32_t addr, uint32_t src_w, uint32_t src_h, void *hwnd,
+     }
+     dw = floorf(dw + 0.5f); dh = floorf(dh + 0.5f);
+     ID3D11DeviceContext_ClearRenderTargetView(G.ctx, G.swap_rtv, black);
+-    blit(s->srv, 0.0f, 0.0f, (float)src_w / (float)s->w, (float)src_h / (float)s->h, G.swap_rtv,
++    blit(src, 0.0f, 0.0f, u1, v1, G.swap_rtv,
+          floorf(((float)G.swap_w - dw) * 0.5f), floorf(((float)G.swap_h - dh) * 0.5f), dw, dh, 1, 0);
+ 
+     ow = (uint32_t)dw; oh = (uint32_t)dh;
+@@ -1644,6 +1659,46 @@ int nv2a_gpu_present(uint32_t addr, uint32_t src_w, uint32_t src_h, void *hwnd,
+     return 1;
+ }
+ 
++static int nv2a_gpu_present(uint32_t addr, uint32_t src_w, uint32_t src_h, void *hwnd, float aspect)
++{
++    Surf *s;
++
++    if (G.state <= 0)
++        return 0;
++    s = surf_find(addr);
++    if (!s || s->swizzled || !swap_get((HWND)hwnd))
++        return 0;
++    if (src_w > s->w || !src_w) src_w = s->w;
++    if (src_h > s->h || !src_h) src_h = s->h;
++    return present_srv(s->srv, (float)src_w / (float)s->w, (float)src_h / (float)s->h, aspect);
++}
++
++static int present_rgb(const uint32_t *rgb, uint32_t w, uint32_t h, void *hwnd, float aspect)
++{
++    static ID3D11Texture2D *tex;
++    static ID3D11ShaderResourceView *srv;
++    static uint32_t tw, th;
++
++    if (G.state <= 0 || !G.swap || !rgb || !w || !h || !swap_get((HWND)hwnd))
++        return 0;
++    if (!srv || tw != w || th != h) {
++        D3D11_TEXTURE2D_DESC td;
++        if (srv) ID3D11ShaderResourceView_Release(srv);
++        if (tex) ID3D11Texture2D_Release(tex);
++        tex = NULL; srv = NULL;
++        memset(&td, 0, sizeof td);
++        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
++        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
++        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++        if (FAILED(ID3D11Device_CreateTexture2D(G.dev, &td, NULL, &tex))
++            || FAILED(ID3D11Device_CreateShaderResourceView(G.dev, (ID3D11Resource *)tex, NULL, &srv)))
++            return 0;
++        tw = w; th = h;
++    }
++    ID3D11DeviceContext_UpdateSubresource(G.ctx, (ID3D11Resource *)tex, 0, NULL, rgb, w * 4, 0);
++    return present_srv(srv, 1.0f, 1.0f, aspect);
++}
++
+ /* ---- vertex programs on the GPU ----------------------------------------- *
+  *
+  * The title's vertex program, translated by nv2a_vsh_interp.c, with the
+@@ -1780,14 +1835,14 @@ static int vs2_buffers(void)
+     return 1;
+ }
+ 
+-int nv2a_gpu_vs_ready(const Nv2aGpuVs *v)
++static int nv2a_gpu_vs_ready(const Nv2aGpuVs *v)
+ {
+     if (!nv2a_gpu_enabled() || !vs2_buffers())
+         return 0;
+     return vs2_get(v) != NULL && G.layout2 != NULL;
+ }
+ 
+-void nv2a_gpu_draw_vs(const Nv2aGpuDraw *d, const Nv2aGpuVs *v, const float *verts,
++static void nv2a_gpu_draw_vs(const Nv2aGpuDraw *d, const Nv2aGpuVs *v, const float *verts,
+                       uint32_t nverts, const uint32_t *idx, uint32_t nidx)
+ {
+     ID3D11VertexShader *vs;
+@@ -1847,7 +1902,7 @@ void nv2a_gpu_draw_vs(const Nv2aGpuDraw *d, const Nv2aGpuVs *v, const float *ver
+     G.n_draws++;
+ }
+ 
+-void nv2a_gpu_clear(const Nv2aGpuDraw *d, int color, uint32_t argb,
++static void nv2a_gpu_clear(const Nv2aGpuDraw *d, int color, uint32_t argb,
+                     uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                     int depth, float z01)
+ {
+@@ -1885,16 +1940,68 @@ void nv2a_gpu_clear(const Nv2aGpuDraw *d, int color, uint32_t argb,
+     }
+ }
+ 
+-int nv2a_gpu_download(uint32_t addr, uint8_t *dst, uint32_t pitch, uint32_t bpp,
++/* A read-back on its way: copied on the GPU, not in guest memory yet. */
++static struct {
++    int on;
++    uint8_t *dst;
++    uint32_t pitch, bpp, x, y, w, h;
++} s_readback;
++
++static int readback_finish(void)
++{
++    D3D11_MAPPED_SUBRESOURCE m;
++    uint32_t row, x = s_readback.x, y = s_readback.y, w = s_readback.w, h = s_readback.h;
++
++    if (!s_readback.on)
++        return 0;
++    s_readback.on = 0;
++    if (FAILED(ID3D11DeviceContext_Map(G.ctx, (ID3D11Resource *)G.staging, 0, D3D11_MAP_READ, 0, &m)))
++        return 0;
++    for (row = 0; row < h; row++) {
++        const uint32_t *src = (const uint32_t *)((const uint8_t *)m.pData + (size_t)row * m.RowPitch);
++        uint8_t *out = s_readback.dst + (size_t)(y + row) * s_readback.pitch
++                     + (size_t)x * s_readback.bpp;
++        if (s_readback.bpp == 4)
++            memcpy(out, src, (size_t)w * 4);
++        else {
++            uint32_t i;
++            for (i = 0; i < w; i++)
++                ((uint16_t *)out)[i] = (uint16_t)(((src[i] >> 8) & 0xF800)
++                    | ((src[i] >> 5) & 0x07E0) | ((src[i] >> 3) & 0x001F));
++        }
++    }
++    ID3D11DeviceContext_Unmap(G.ctx, (ID3D11Resource *)G.staging, 0);
++    return 1;
++}
++
++/* Waiting for the frame just drawn stalls this thread until the GPU is done
++ * with it. RECOMP_GPU_ASYNC_READBACK=1 collects it at the next flip instead:
++ * guest memory then holds each frame one flip late, which only a title that
++ * reads its own screen back can tell. Only for the screen buffers named by
++ * RECOMP_PRESENT_SIZE, which live as long as the title does: the memory of any
++ * other surface may belong to something else by the next flip. Not while the video overlay is up --
++ * the window is composed from the guest copy then. */
++static int readback_async(uint32_t w, uint32_t h)
++{
++    extern int nv2a_pb_exec_is_screen(uint32_t w, uint32_t h);
++    extern int xbox_FramebufferWindowOverlay(void);
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("RECOMP_GPU_ASYNC_READBACK");
++        on = e && *e && *e != '0';
++    }
++    return on && nv2a_pb_exec_is_screen(w, h) && !xbox_FramebufferWindowOverlay();
++}
++
++static int nv2a_gpu_download(uint32_t addr, uint8_t *dst, uint32_t pitch, uint32_t bpp,
+                       uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+ {
+     Surf *s;
+-    D3D11_MAPPED_SUBRESOURCE m;
+     D3D11_BOX box;
+-    uint32_t row;
+ 
+     if (G.state <= 0)
+         return 0;
++    readback_finish();
+     s = surf_find(addr);
+     if (!s || s->swizzled || s->bpp != bpp)
+         return 0;
+@@ -1929,22 +2036,10 @@ int nv2a_gpu_download(uint32_t addr, uint8_t *dst, uint32_t pitch, uint32_t bpp,
+     } else
+     ID3D11DeviceContext_CopySubresourceRegion(G.ctx, (ID3D11Resource *)G.staging, 0, 0, 0, 0,
+                                               (ID3D11Resource *)s->tex, 0, &box);
+-    if (FAILED(ID3D11DeviceContext_Map(G.ctx, (ID3D11Resource *)G.staging, 0, D3D11_MAP_READ, 0, &m)))
+-        return 0;
+-    for (row = 0; row < h; row++) {
+-        const uint32_t *src = (const uint32_t *)((const uint8_t *)m.pData + (size_t)row * m.RowPitch);
+-        uint8_t *out = dst + (size_t)(y + row) * pitch + (size_t)x * bpp;
+-        if (bpp == 4)
+-            memcpy(out, src, (size_t)w * 4);
+-        else {
+-            uint32_t i;
+-            for (i = 0; i < w; i++)
+-                ((uint16_t *)out)[i] = (uint16_t)(((src[i] >> 8) & 0xF800)
+-                    | ((src[i] >> 5) & 0x07E0) | ((src[i] >> 3) & 0x001F));
+-        }
+-    }
+-    ID3D11DeviceContext_Unmap(G.ctx, (ID3D11Resource *)G.staging, 0);
+-    return 1;
++    s_readback.on = 1;
++    s_readback.dst = dst; s_readback.pitch = pitch; s_readback.bpp = bpp;
++    s_readback.x = x; s_readback.y = y; s_readback.w = w; s_readback.h = h;
++    return readback_async(x + w, y + h) ? 1 : readback_finish();
+ }
+ 
+ /* ---- visibility tests --------------------------------------------------- */
+@@ -1985,7 +2080,7 @@ static void zpass_end(void)
+     G.q_active = NULL;
+ }
+ 
+-void nv2a_gpu_zpass_enable(int on)
++static void nv2a_gpu_zpass_enable(int on)
+ {
+     if (G.state <= 0)
+         return;
+@@ -1994,7 +2089,7 @@ void nv2a_gpu_zpass_enable(int on)
+     else zpass_end();
+ }
+ 
+-void nv2a_gpu_zpass_reset(void)
++static void nv2a_gpu_zpass_reset(void)
+ {
+     if (G.state <= 0)
+         return;
+@@ -2005,7 +2100,7 @@ void nv2a_gpu_zpass_reset(void)
+         zpass_begin();
+ }
+ 
+-uint32_t nv2a_gpu_zpass_count(void)
++static uint32_t nv2a_gpu_zpass_count(void)
+ {
+     if (G.state <= 0)
+         return 0;
+@@ -2016,7 +2111,7 @@ uint32_t nv2a_gpu_zpass_count(void)
+     return G.zpass_total > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)G.zpass_total;
+ }
+ 
+-void nv2a_gpu_frame(void)
++static void nv2a_gpu_frame(void)
+ {
+     if (G.state <= 0)
+         return;
+@@ -2028,6 +2123,68 @@ void nv2a_gpu_frame(void)
+     G.n_draws = 0;
+ }
+ 
++#undef nv2a_gpu_draw
++#undef nv2a_gpu_draw_vs
++#undef nv2a_gpu_vs_ready
++#undef nv2a_gpu_clear
++#undef nv2a_gpu_download
++#undef nv2a_gpu_present
++#undef nv2a_gpu_frame
++#undef nv2a_gpu_zpass_enable
++#undef nv2a_gpu_zpass_reset
++#undef nv2a_gpu_zpass_count
++
++static CRITICAL_SECTION s_lock;
++static INIT_ONCE s_lock_once = INIT_ONCE_STATIC_INIT;
++static BOOL CALLBACK lock_init(PINIT_ONCE o, PVOID p, PVOID *c)
++{ (void)o; (void)p; (void)c; InitializeCriticalSection(&s_lock); return TRUE; }
++static void lock(void)
++{
++    InitOnceExecuteOnce(&s_lock_once, lock_init, NULL, NULL);
++    EnterCriticalSection(&s_lock);
++}
++static void unlock(void) { LeaveCriticalSection(&s_lock); }
++
++void nv2a_gpu_draw(const Nv2aGpuDraw *d, const Nv2aGpuVertex *v, uint32_t n)
++{ lock(); gpu_locked_draw(d, v, n); unlock(); }
++void nv2a_gpu_draw_vs(const Nv2aGpuDraw *d, const Nv2aGpuVs *v, const float *verts,
++                      uint32_t nverts, const uint32_t *idx, uint32_t nidx)
++{ lock(); gpu_locked_draw_vs(d, v, verts, nverts, idx, nidx); unlock(); }
++int nv2a_gpu_vs_ready(const Nv2aGpuVs *v)
++{ int r; lock(); r = gpu_locked_vs_ready(v); unlock(); return r; }
++void nv2a_gpu_clear(const Nv2aGpuDraw *d, int color, uint32_t argb, uint32_t x0, uint32_t y0,
++                    uint32_t x1, uint32_t y1, int depth, float z01)
++{ lock(); gpu_locked_clear(d, color, argb, x0, y0, x1, y1, depth, z01); unlock(); }
++int nv2a_gpu_download(uint32_t addr, uint8_t *dst, uint32_t pitch, uint32_t bpp, uint32_t x,
++                      uint32_t y, uint32_t w, uint32_t h)
++{ int r; lock(); r = gpu_locked_download(addr, dst, pitch, bpp, x, y, w, h); unlock(); return r; }
++static volatile LONG s_present_count;
++int nv2a_gpu_present(uint32_t addr, uint32_t src_w, uint32_t src_h, void *hwnd, float aspect)
++{
++    int r;
++    lock();
++    r = gpu_locked_present(addr, src_w, src_h, hwnd, aspect);
++    if (r) InterlockedIncrement(&s_present_count);
++    unlock();
++    return r;
++}
++uint32_t nv2a_gpu_present_count(void) { return (uint32_t)s_present_count; }
++int nv2a_gpu_present_rgb(const uint32_t *rgb, uint32_t w, uint32_t h, void *hwnd, float aspect,
++                         uint32_t expect)
++{
++    int r = 0;
++    lock();
++    if ((uint32_t)s_present_count == expect)
++        r = present_rgb(rgb, w, h, hwnd, aspect);
++    unlock();
++    return r;
++}
++void nv2a_gpu_frame(void) { lock(); gpu_locked_frame(); unlock(); }
++void nv2a_gpu_zpass_enable(int on) { lock(); gpu_locked_zpass_enable(on); unlock(); }
++void nv2a_gpu_zpass_reset(void) { lock(); gpu_locked_zpass_reset(); unlock(); }
++uint32_t nv2a_gpu_zpass_count(void)
++{ uint32_t r; lock(); r = gpu_locked_zpass_count(); unlock(); return r; }
++
+ #else  /* !_WIN32 */
+ 
+ #include "nv2a_gpu.h"
+@@ -2048,6 +2205,10 @@ void nv2a_gpu_set_hdr(int on, float paper_nits, float peak_nits) { (void)on; (vo
+ int  nv2a_gpu_hdr_display(void) { return -1; }
+ int  nv2a_gpu_present(uint32_t addr, uint32_t src_w, uint32_t src_h, void *hwnd, float aspect)
+ { (void)addr; (void)src_w; (void)src_h; (void)hwnd; (void)aspect; return 0; }
++uint32_t nv2a_gpu_present_count(void) { return 0; }
++int  nv2a_gpu_present_rgb(const uint32_t *rgb, uint32_t w, uint32_t h, void *hwnd, float aspect,
++                          uint32_t expect)
++{ (void)expect; (void)rgb; (void)w; (void)h; (void)hwnd; (void)aspect; return 0; }
+ void nv2a_gpu_zpass_enable(int on) { (void)on; }
+ void nv2a_gpu_zpass_reset(void) {}
+ uint32_t nv2a_gpu_zpass_count(void) { return 0; }
+diff --git a/src/kernel/nv2a_gpu.h b/src/kernel/nv2a_gpu.h
+index 3f7cec3..cf8bed7 100644
+--- a/src/kernel/nv2a_gpu.h
++++ b/src/kernel/nv2a_gpu.h
+@@ -130,6 +130,17 @@ int  nv2a_gpu_hdr_display(void);
+ int  nv2a_gpu_present(uint32_t addr, uint32_t src_w, uint32_t src_h,
+                       void *hwnd, float aspect);
+ 
++/* Show a w x h picture (0x00RRGGBB rows, top down) in the window the last
++ * nv2a_gpu_present went to: a movie frame from the video overlay, which is not
++ * on any surface. Callable from the window thread. Returns 0 if the window is
++ * not this renderer's. */
++int  nv2a_gpu_present_rgb(const uint32_t *rgb, uint32_t w, uint32_t h,
++                          void *hwnd, float aspect, uint32_t expect);
++/* How many frames nv2a_gpu_present has shown. nv2a_gpu_present_rgb shows
++ * nothing unless this still equals `expect`, so a picture prepared before a
++ * newer frame went up never covers it. */
++uint32_t nv2a_gpu_present_count(void);
++
+ /* Implemented by the host menu (recomp_menu.c): the picture to lay over a
+  * w x h frame, 0x00RRGGBB rows top down, or NULL for none. *changed is set
+  * when it differs from the last one returned. */
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index 7e006e9..64eca02 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -77,7 +77,6 @@ extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
+  * nothing is strictly better than writing over the guest, and a title that
+  * cannot draw is easier to debug than one that has been overwritten.
+  */
+-static int exec_verbose(void);
+ static int guest_span_ok(uint64_t addr, uint32_t bytes);
+ 
+ static int surface_hits_image(uint32_t base, uint32_t bytes)
+@@ -623,9 +622,35 @@ static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
+ 
+ static uint32_t surface_bpp(void);
+ 
++/* RECOMP_PRESENT_SIZE=<w>x<h>: the size of the title's swap-chain buffers.
++ *
++ * "Biggest surface wins" is wrong for a title that renders its scene into a
++ * power-of-two texture larger than the screen and copies that to the back
++ * buffer (Shadow of Memories: 1024x512 against 640x480): the texture was shown,
++ * already cleared for the next frame. With the size known, a surface of that
++ * size beats any other. */
++static int present_sized(uint32_t w, uint32_t h)
++{
++    static int init;
++    static uint32_t pw, ph;
++    if (!init) {
++        const char *e = getenv("RECOMP_PRESENT_SIZE");
++        unsigned a = 0, b = 0;
++        init = 1;
++        if (e && sscanf(e, "%ux%u", &a, &b) == 2) { pw = a; ph = b; }
++    }
++    return pw && w == pw && h == ph;
++}
++
++int nv2a_pb_exec_is_screen(uint32_t w, uint32_t h) { return present_sized(w, h); }
++
+ static void note_drawn(void)
+ {
+-    if (!s_gpu.drawn_stale && s_gpu.drawn_offset
++    int sized = present_sized(s_gpu.clip_w, s_gpu.clip_h);
++    if (!s_gpu.drawn_stale && s_gpu.drawn_offset && !sized
++        && present_sized(s_gpu.drawn_w, s_gpu.drawn_h))
++        return;
++    if (!sized && !s_gpu.drawn_stale && s_gpu.drawn_offset
+         && s_gpu.clip_w * s_gpu.clip_h < s_gpu.drawn_w * s_gpu.drawn_h)
+         return;
+     s_gpu.drawn_stale = 0;
+@@ -3738,6 +3763,61 @@ static void xf_queue_push(const XfTri *T)
+     s_xfq_px += (long)(T->maxx - T->minx) * (T->maxy - T->miny);
+ }
+ 
++/* What raster_xf_triangle works out for every triangle is the same for a whole
++ * batch on its way to the hardware rasteriser: raster_batch_program settles it
++ * once here. */
++static struct { int on, use_rc, mode, textured, noted; } s_tri_batch;
++
++/* 0: nothing of this batch can be drawn. */
++static int tri_batch_begin(void)
++{
++    static int no_rc = -1;
++    uint32_t bpp = surface_bpp();
++
++    if (no_rc < 0)
++        no_rc = getenv("RECOMP_NO_COMBINERS") != NULL;
++    if (bpp != 4 && bpp != 2)
++        return 0;
++    if (!surface_begin_batch((const uint8_t *)xbox_GetMemoryOffset()))
++        return 0;
++    s_tri_batch.use_rc = s_gpu.rc_seen && !no_rc;
++    s_tri_batch.mode = s_tri_batch.use_rc ? NV2A_GPU_RC : NV2A_GPU_MODULATE;
++    s_tri_batch.textured = s_tri_batch.use_rc ? 0 : (s_gpu.texs[0].valid && !s_xf_no_tex);
++    s_tri_batch.noted = 0;
++    s_tri_batch.on = 1;
++    return 1;
++}
++
++static void tri_batch_add(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
++                          const Nv2aVshOutput *vc)
++{
++    const float *a = va->pos, *b = vb->pos, *c = vc->pos;
++    Nv2aGpuVertex *o;
++    float area;
++
++    if (a[3] <= 0.0f || b[3] <= 0.0f || c[3] <= 0.0f) {
++        s_gpu.tris_behind++;
++        return;
++    }
++    area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
++    if (area == 0.0f || area != area) {
++        s_gpu.xf_degenerate++;
++        return;
++    }
++    o = gpu_queue_slot(s_tri_batch.mode, s_tri_batch.textured);
++    if (!o)
++        return;
++    gpu_from_xf(va, &o[0], s_tri_batch.use_rc);
++    gpu_from_xf(vb, &o[1], s_tri_batch.use_rc);
++    gpu_from_xf(vc, &o[2], s_tri_batch.use_rc);
++    s_gpu.xf_drawn++;
++    s_gpu.tris_drawn++;
++    if (!s_tri_batch.noted) {
++        s_tri_batch.noted = 1;
++        note_drawn();
++    }
++}
++
+ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
+                                const Nv2aVshOutput *vc)
+ {
+@@ -3749,6 +3829,10 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
+     int k;
+     static int no_rc = -1;
+ 
++    if (s_tri_batch.on) {
++        tri_batch_add(va, vb, vc);
++        return;
++    }
+     if (no_rc < 0)
+         no_rc = getenv("RECOMP_NO_COMBINERS") != NULL;
+     memset(&T, 0, sizeof T);
+@@ -3967,10 +4051,13 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
+     }
+     planes = near_z ? 2 : 1;
+     in[0] = a; in[1] = b; in[2] = c;
++
+     for (i = 0; i < 3; i++) {
+-        p0[i] = *in[i];
++        /* Only the position is needed to test; the rest is copied below for
++         * the few triangles that are cut. */
+         for (j = 0; j < 3; j++)
+             p0[i].pos[j] = in[i]->pos[j] * in[i]->pos[3];
++        p0[i].pos[3] = in[i]->pos[3];
+         for (pl = 0; pl < planes; pl++) {
+             float d = xf_clip_dist(&p0[i], pl);
+             if (d != d || d - d != 0.0f)
+@@ -3983,6 +4070,11 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
+         raster_xf_triangle(a, b, c);
+         return;
+     }
++    for (i = 0; i < 3; i++) {
++        p0[i] = *in[i];
++        for (j = 0; j < 3; j++)
++            p0[i].pos[j] = in[i]->pos[j] * in[i]->pos[3];
++    }
+     n = xf_clip_poly(p0, n, 0, p1);
+     if (planes > 1 && n)
+         n = xf_clip_poly(p1, n, 1, p0);
+@@ -4302,9 +4394,32 @@ static void raster_batch_program(void)
+         return;
+     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
+         return;
+-    for (i = 0; i < n; i++)
+-        if (!transform_vertex(s_gpu.idx[i], &s_xf[i]))
+-            return;                                    /* no program loaded */
++    {
++        /* An index that comes back gives the same vertex: neither the streams
++         * nor the state change inside a batch. A triangle list uses each
++         * vertex about six times, so most of the transform and lighting work
++         * was repeats. seen[] holds the batch that last met the index. */
++        static uint32_t seen[65536], slot[65536], batch;
++
++        if (++batch == 0) {
++            memset(seen, 0, sizeof seen);
++            batch = 1;
++        }
++        for (i = 0; i < n; i++) {
++            uint32_t ix = s_gpu.idx[i];
++
++            if (ix < 65536 && seen[ix] == batch) {
++                s_xf[i] = s_xf[slot[ix]];
++                continue;
++            }
++            if (!transform_vertex(ix, &s_xf[i]))
++                return;                                /* no program loaded */
++            if (ix < 65536) {
++                seen[ix] = batch;
++                slot[ix] = i;
++            }
++        }
++    }
+     xf_set_viewport();
+     {
+         const VertexAttr *tc = texcoord_attr();
+@@ -4403,6 +4518,8 @@ static void raster_batch_program(void)
+     if (s_gpu.texs[0].valid)
+         note_texture_use();
+ 
++    if (gpu_on() && !tri_batch_begin())
++        return;
+     switch (s_gpu.prim) {
+     case NV_PRIM_TRIANGLES:
+         for (i = 0; i + 2 < n; i += 3)
+@@ -4436,6 +4553,7 @@ static void raster_batch_program(void)
+     default:
+         break;
+     }
++    s_tri_batch.on = 0;
+     /* The batch's triangles, all at once (see xf_queue_push). */
+     xf_queue_flush();
+     if (backend_draws())
+@@ -5571,7 +5689,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+                         const char *e = getenv("RECOMP_GPU_PRESENT");
+                         direct = !(e && e[0] == '0') && !getenv("RECOMP_D3D_PRESENT");
+                     }
+-                    if (direct && nv2a_gpu_present(at, s_gpu.drawn_x + s_gpu.drawn_w,
++                    extern int xbox_FramebufferWindowOverlay(void);
++                    if (direct && !xbox_FramebufferWindowOverlay()
++                        && nv2a_gpu_present(at, s_gpu.drawn_x + s_gpu.drawn_w,
+                                                    s_gpu.drawn_y + s_gpu.drawn_h,
+                                                    xbox_FramebufferWindowHandle(),
+                                                    recomp_present_aspect()))
+diff --git a/src/video/fb_present.c b/src/video/fb_present.c
+index d6a73fc..e84b96f 100644
+--- a/src/video/fb_present.c
++++ b/src/video/fb_present.c
+@@ -613,8 +613,28 @@ static int fb_show(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
+     return 0;
+ }
+ 
++/* Is the title showing the video overlay: a picture waiting, or one up? */
++static volatile LONG s_overlay_on;
++static int fb_overlay_active(void)
++{
++    uint32_t regs[0x1000 / 4];
++    if (!nv2a_hook_pvideo_snapshot(regs))
++        return 0;
++    return (regs[NV_PVIDEO_BUFFER / 4] & 0x11u) != 0
++        || (s_pvideo_source
++            && regs[(NV_PVIDEO_SIZE_IN + s_pvideo_bank * 4) / 4] != UINT32_MAX);
++}
++/* While it is, this thread composes the picture, and the hardware rasteriser
++ * leaves the window alone. */
++int xbox_FramebufferWindowOverlay(void) { return s_overlay_on != 0; }
++
++extern int nv2a_gpu_present_rgb(const uint32_t *, uint32_t, uint32_t, void *, float, uint32_t);
++extern uint32_t nv2a_gpu_present_count(void);
++
+ static DWORD WINAPI fb_thread(LPVOID unused)
+ {
++    int movie_up = 0;               /* the window last got a movie frame */
++    uint32_t movie_count = 0;
+     HWND hwnd;
+     HDC hdc;
+     BITMAPINFO bi;
+@@ -653,8 +673,10 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+                                && r.bottom - r.top <= work.bottom - work.top))
+                 break;
+         }
+-        hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
+-                               WS_OVERLAPPEDWINDOW | WS_VISIBLE,
++        /* A test window placed by RECOMP_WINDOW_POS stays off the taskbar. */
++        hwnd = CreateWindowExA(getenv("RECOMP_WINDOW_POS") ? WS_EX_TOOLWINDOW : 0,
++                               "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
++                               WS_OVERLAPPEDWINDOW,
+                                work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
+                                work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
+                                r.right - r.left, r.bottom - r.top,
+@@ -664,6 +686,17 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+         InterlockedExchange(&s_fb_running, 0);
+         return 0;
+     }
++    {
++        /* RECOMP_WINDOW_POS=<x>,<y>: open there without taking the focus, so a
++         * test run can stay out of the way of whoever is at the desk. */
++        const char *e = getenv("RECOMP_WINDOW_POS");
++        int x, y;
++        if (e && sscanf(e, "%d,%d", &x, &y) == 2)
++            SetWindowPos(hwnd, HWND_BOTTOM, x, y, 0, 0,
++                         SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
++        else
++            ShowWindow(hwnd, SW_SHOWNORMAL);
++    }
+     s_hwnd = hwnd;
+     hdc = GetDC(hwnd);
+     {
+@@ -696,7 +729,11 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+             TranslateMessage(&msg);
+             DispatchMessageA(&msg);
+         }
+-        if (fb_direct()) {
++        /* Read before anything else: see nv2a_gpu_present_count. */
++        uint32_t shown = nv2a_gpu_present_count();
++        if (!fb_pinned)
++            InterlockedExchange(&s_overlay_on, fb_overlay_active());
++        if (fb_direct() && !s_overlay_on) {
+             /* The hardware rasteriser is showing its frames itself; the copy
+              * is still taken, for the dumps. */
+             if (s_rgb)
+@@ -708,7 +745,26 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+              * next flip lands mid-blit. */
+             if (!fb_pinned)
+                 fb_overlay();
+-            paced = fb_show(hwnd, hdc, &bi);
++            /* Once the hardware rasteriser has a swap chain on the window, GDI
++             * drawing never reaches the screen: hand it the movie frame, and
++             * the plain frame once when the movie ends. Otherwise its own last
++             * frame stays up. */
++            if (s_direct_tick && !gpu_present_active()) {
++                if (s_pvideo_source) {
++                    if (nv2a_gpu_present_rgb(s_rgb, s_fb_width, s_fb_height, hwnd,
++                                             recomp_present_aspect(), shown)) {
++                        movie_up = 1;
++                        movie_count = shown;
++                    }
++                } else if (movie_up) {
++                    if (movie_count == shown)
++                        nv2a_gpu_present_rgb(s_rgb, s_fb_width, s_fb_height, hwnd,
++                                             recomp_present_aspect(), shown);
++                    movie_up = 0;
++                }
++            } else {
++                paced = fb_show(hwnd, hdc, &bi);
++            }
+         } else if (s_fb_va && s_fb_pitch && s_rgb) {
+             /* No flip yet, or pinned with RECOMP_FB_VA: read guest memory as
+              * before, which is also what a title that never flips needs. */
+diff --git a/src/video/recomp_menu.c b/src/video/recomp_menu.c
+index 146b8bc..cc504a0 100644
+--- a/src/video/recomp_menu.c
++++ b/src/video/recomp_menu.c
+@@ -528,37 +528,8 @@ const uint32_t *nv2a_gpu_overlay_cb(uint32_t w, uint32_t h, int *changed_out)
+ 
+ #else  /* !_WIN32 */
+ 
+-/* No menu here yet, but the settings a title reads are still taken from
+- * recomp.ini (in RECOMP_INI_DIR, else the current directory), so they can be
+- * set by hand: the same file and names as on Windows. */
+ static RecompSettings s_set = { 2, 0, 0, 0, 200, 1000, 1, 0 };
+-const RecompSettings *recomp_settings(void)
+-{
+-    static int loaded;
+-    if (!__atomic_exchange_n(&loaded, 1, __ATOMIC_SEQ_CST)) {
+-        const char *dir = getenv("RECOMP_INI_DIR");
+-        char path[4096], line[128];
+-        FILE *f;
+-        int v;
+-
+-        snprintf(path, sizeof path, "%s%srecomp.ini", dir && *dir ? dir : "", dir && *dir ? "/" : "");
+-        f = fopen(path, "r");
+-        if (f) {
+-            while (fgets(line, sizeof line, f)) {
+-                if (sscanf(line, "widescreen = %d", &v) == 1)
+-                    s_set.widescreen = v != 0;
+-                else if (sscanf(line, "fullscreen = %d", &v) == 1)
+-                    s_set.fullscreen = v != 0;
+-                else if (sscanf(line, "skip_intro_videos = %d", &v) == 1)
+-                    s_set.skip_intro = v != 0;
+-                else if (sscanf(line, "fps_cap = %d", &v) == 1 && (v == 0 || v == -1 || (v >= 20 && v <= 1000)))
+-                    s_set.fps_cap = v;
+-            }
+-            fclose(f);
+-        }
+-    }
+-    return &s_set;
+-}
++const RecompSettings *recomp_settings(void) { return &s_set; }
+ float recomp_present_aspect(void) { return 4.0f / 3.0f; }
+ void recomp_menu_open(void) {}
+ void recomp_menu_toggle(void) {}

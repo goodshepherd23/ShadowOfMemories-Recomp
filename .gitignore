@@ -1,0 +1,12 @@
+# Built on your PC from your own disc: never commit any of this
+/xboxrecomp/
+/game/
+/out/
+/port/src/recomp/
+/port/build/
+/gen_stage/
+*.iso
+*.xiso
+*.xbe
+*.log
+saves/
