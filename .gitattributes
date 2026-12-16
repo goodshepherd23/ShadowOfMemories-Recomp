@@ -1,2 +1,3 @@
 # Keep patches byte-for-byte so git apply works whatever core.autocrlf is
 *.patch -text
+*.cmd text eol=crlf

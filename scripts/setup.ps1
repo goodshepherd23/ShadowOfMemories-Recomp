@@ -29,7 +29,13 @@ $Known = 'df3853ce7ee4b65ac21aa934985358d154fba122a916f2df1bdc882661220e50'  # E
 $XbrTag = 'v0.19.0'
 $EtmPatch = 'https://raw.githubusercontent.com/jeremybris/enter-the-matrix-recomp/626e53daecd36ef18a6836c1c37b75a39245d3e3/patches/xboxrecomp-etm.patch'
 
-function Step($m) { Write-Host "`n== $m" -ForegroundColor Cyan }
+$script:StepNo = 0
+function Step($m) {
+  # "progress <0..1> <text>" lines are read by launchers (Quiver, RecompLauncher)
+  Write-Host ("progress {0:0.00} {1}" -f ($script:StepNo / 7), $m)
+  $script:StepNo++
+  Write-Host "`n== $m" -ForegroundColor Cyan
+}
 function Run($exe) {
   & $exe @args
   if ($LASTEXITCODE -ne 0) { throw "$exe failed (exit $LASTEXITCODE)" }

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Shadow of Memories",
+  "repo": "goodshepherd23/ShadowOfMemories-Recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc image (.iso, full dump) of Shadow of Memories (Europe) (En,Fr,De,Es,It). Setting up builds the game on your PC: it needs Git, Python 3.10+ and Visual Studio 2022+ with C++, and takes several minutes.",
+      "formats": [{ "type": "file", "extensions": ["iso"] }],
+      "check": { "xdvdfs": "default.xbe" }
+    }
+  ],
+  "prepare": {
+    "program": ["ShadowOfMemories.cmd"],
+    "args": ["--prepare", "--game", "{input:game}"],
+    "label": "Recompiling and building the game from your disc",
+    "done": ["{install}/out/ShadowOfMemories.exe"]
+  },
+  "start": {
+    "program": ["ShadowOfMemories.cmd"],
+    "args": ["--play"]
+  },
+  "saves": ["{install}/out/saves/UDATA/4b4e000e"],
+  "folders": {
+    "game": [{ "path": "{install}/out/game" }],
+    "saves": [{ "path": "{install}/out/saves" }],
+    "logs": [{ "path": "{install}/out" }]
+  },
+  "exit_codes": {
+    "120": "The game isn't built yet. Set it up again from your disc image on the game's page."
+  }
+}
