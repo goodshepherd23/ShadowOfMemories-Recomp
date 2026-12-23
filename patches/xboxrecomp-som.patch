@@ -1,3 +1,74 @@
+diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
+index f10c739..41c16bd 100644
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -63,6 +63,35 @@ static DWORD g_last_packet[XBOX_MAX_CONTROLLERS] = { 0 };
+ /* The keyboard on port 0 (RECOMP_KEYBOARD=1) comes from keyboard.c, shared
+  * with the SDL backend; the GDI window in fb_present.c records the keys. */
+ 
++/* Is one of this program's windows in front?
++ *
++ * XInput reports to every program that asks, whichever window has the focus,
++ * so without this a pad being used in another game also plays this one. The
++ * keyboard and mouse already stop with the focus. Any window of the process
++ * counts, message boxes included.
++ *
++ * RECOMP_PAD_BACKGROUND=1 reads the pad in the background as well. */
++static int pad_has_focus(void)
++{
++    static int background = -1;
++    DWORD pid = 0;
++    HWND fg;
++
++    if (background < 0) {
++        const char *e = getenv("RECOMP_PAD_BACKGROUND");
++        background = e && *e && *e != '0';
++    }
++    if (background)
++        return 1;
++    fg = GetForegroundWindow();
++    return fg && GetWindowThreadProcessId(fg, &pid)
++        && pid == GetCurrentProcessId();
++}
++
++/* Motors this program left running, so that losing the focus can stop them
++ * once without touching rumble that belongs to the program now in front. */
++static volatile LONG g_rumbling[XBOX_MAX_CONTROLLERS];
++
+ /* Port 0 is driven by every XInput controller at once.
+  *
+  * Windows numbers controllers itself, and the one in the player's hands is
+@@ -162,6 +191,16 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+     g_controller_connected[dwPort] = TRUE;
+     g_last_packet[dwPort] = xi_state.dwPacketNumber;
+ 
++    /* In the background the pad stays connected, at rest: unplugging it would
++     * bring up the title's "reconnect the controller" screen. */
++    if (!pad_has_focus()) {
++        memset(&xi_state.Gamepad, 0, sizeof xi_state.Gamepad);
++        if (InterlockedExchange(&g_rumbling[dwPort], 0)) {
++            XINPUT_VIBRATION stop = { 0, 0 };
++            XInputSetState(dwPort, &stop);
++        }
++    }
++
+     memset(pState, 0, sizeof(XBOX_INPUT_STATE));
+     pState->dwPacketNumber = xi_state.dwPacketNumber;
+     pState->Gamepad.wButtons = xi_state.Gamepad.wButtons & 0x00FF;
+@@ -204,8 +243,13 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+     if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
+         return ERROR_DEVICE_NOT_CONNECTED;
+ 
++    if (!pad_has_focus())
++        return ERROR_SUCCESS;
++
+     xi_vib.wLeftMotorSpeed = pVibration->wLeftMotorSpeed;
+     xi_vib.wRightMotorSpeed = pVibration->wRightMotorSpeed;
++    InterlockedExchange(&g_rumbling[dwPort],
++                        xi_vib.wLeftMotorSpeed || xi_vib.wRightMotorSpeed);
+     return XInputSetState(dwPort, &xi_vib);
+ }
+ 
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
 index 8405d31..c7288d3 100644
 --- a/src/kernel/kernel_bridge.c

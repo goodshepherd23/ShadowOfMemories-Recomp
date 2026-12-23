@@ -54,7 +54,9 @@ F11 or Alt+Enter switches between a window and borderless full screen. Saves
 go to a `saves` folder beside the exe. Logs are written beside the exe as
 `som.log` and `xbox_kernel.log`.
 
-An Xbox-style (XInput) controller works. The keyboard also works as a
+An Xbox-style (XInput) controller works. It is ignored while another window is
+in front; set the environment variable `RECOMP_PAD_BACKGROUND=1` to keep it
+active in the background. The keyboard also works as a
 controller:
 
 | Controller | Keyboard |
@@ -87,7 +89,7 @@ Known issues:
 |---|---|
 | `seeds.json` | Function starts the disassembler misses, and `not_function` marks for false starts. The false starts are bytes of the animation tables inside `.text` that decode as calls. |
 | `port/` | The game project: CMake file, entry point (`main.c`), and hand-written replacements for a few recompiled functions (`som_overrides.c`, `recomp_manual.c`). |
-| `patches/xboxrecomp-som.patch` | Changes to xboxrecomp (applied after the Enter the Matrix patch): per-batch triangle setup for the GPU path, readback limited to the screen buffers, and window handling. |
+| `patches/xboxrecomp-som.patch` | Changes to xboxrecomp (applied after the Enter the Matrix patch): per-batch triangle setup for the GPU path, readback limited to the screen buffers, window handling, and ignoring the controller in the background. |
 | `scripts/setup.ps1` | Builds everything from your disc image. |
 
 ## AI use
