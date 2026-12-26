@@ -94,8 +94,10 @@ Known issues:
 
 ## AI use
 
-This port was made mostly with AI: Claude (Anthropic) wrote the port's code,
-patches and scripts under the owner's direction and testing.
+goodshepherd23 directed this port, and compiled and tested the builds. Claude
+(Anthropic) was used for much of the code, including the rendering patch, the
+port code and the setup scripts. The game code itself is translated from the
+original by xboxrecomp, not written by AI.
 
 ## Credits and licences
 
